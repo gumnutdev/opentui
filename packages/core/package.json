@@ -40,7 +40,8 @@
     "diff": "8.0.2",
     "jimp": "1.6.0",
     "marked": "17.0.1",
-    "yoga-layout": "3.2.1"
+    "yoga-layout": "3.2.1",
+    "foiled": "file:../../../foiled"
   },
   "peerDependencies": {
     "web-tree-sitter": "0.25.10"
