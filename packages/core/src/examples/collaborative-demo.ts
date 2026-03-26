@@ -5,7 +5,6 @@ import {
   TextRenderable,
   KeyEvent,
   SyntaxStyle,
-  RGBA,
 } from "../index.js"
 import { CollaborativeAdapter } from "../lib/collaborative-adapter.js"
 import { GumnutFloor } from "foiled/client/lib/gumnut/floor.ts"
@@ -46,10 +45,6 @@ export async function run(rendererInstance: CliRenderer): Promise<void> {
 
   // Set up syntax style for remote cursor highlighting
   const syntaxStyle = SyntaxStyle.create()
-  const remoteCursorStyleId = syntaxStyle.registerStyle("remote-cursor", {
-    bg: RGBA.fromValues(1, 0.6, 0, 0.8),
-    fg: RGBA.fromValues(0, 0, 0, 1),
-  })
 
   editor = new TextareaRenderable(renderer, {
     id: "editor",
@@ -85,7 +80,7 @@ export async function run(rendererInstance: CliRenderer): Promise<void> {
     renderer?.requestRender()
   })
 
-  adapter.setRemoteCursorStyleId(remoteCursorStyleId)
+  adapter.registerCursorStyles(syntaxStyle)
 
   // Handle ESC to quit
   rendererInstance.keyInput.on("keypress", (key: KeyEvent) => {
@@ -128,7 +123,15 @@ export async function run(rendererInstance: CliRenderer): Promise<void> {
 
     // Main event loop
     for (;;) {
-      if (ac.signal.aborted) break
+      if (ac.signal.aborted) {
+        // Flush pending operations (e.g. cursor removal from destroy)
+        const finalOut = floor.next()
+        finalOut?.forEach((prep, seq) => {
+          const pack: InPacket = { ...prep, v: version, seq }
+          sess.send({ d: pack })
+        })
+        break
+      }
 
       await Promise.race([sess.in.wait(), floor.wait()])
 

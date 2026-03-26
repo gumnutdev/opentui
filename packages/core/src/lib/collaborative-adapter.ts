@@ -1,7 +1,24 @@
 import type { EditBuffer } from "../edit-buffer.js"
 import type { EditorView } from "../editor-view.js"
+import type { SyntaxStyle } from "../syntax-style.js"
+import { RGBA } from "./RGBA.js"
 import { GumnutFloor, type FloorReadApi, type InoChanges } from "foiled/client/lib/gumnut/floor.ts"
 import { InoPosRef } from "foiled/client/lib/gumnut/types.ts"
+
+/**
+ * Distinct cursor colors for remote users.
+ * Chosen for visibility against both dark and light backgrounds.
+ */
+const CURSOR_COLORS: [number, number, number][] = [
+  [0.2, 0.71, 1.0], // blue
+  [1.0, 0.44, 0.37], // red/coral
+  [0.3, 0.87, 0.56], // green
+  [0.78, 0.49, 1.0], // purple
+  [1.0, 0.76, 0.03], // yellow/gold
+  [1.0, 0.47, 0.78], // pink
+  [0.0, 0.84, 0.78], // teal
+  [1.0, 0.6, 0.2], // orange
+]
 
 /**
  * Convert a display-width offset (used by OpenTUI's EditBuffer) to a JS string index.
@@ -205,7 +222,7 @@ export class CollaborativeAdapter {
 
   // Remote cursor rendering
   private static readonly REMOTE_CURSOR_HLREF = 60000
-  private remoteCursorStyleId: number | null = null
+  private remoteCursorStyleIds: number[] = []
   // Our slot ref in the cursors inode (so we can filter self out)
   private localCursorSlotRef: InoPosRef | null = null
   // Last broadcast cursor offset to avoid redundant updates
@@ -595,6 +612,10 @@ export class CollaborativeAdapter {
       ? this.floor.resolveRef(this.localCursorSlotRef) - 1
       : -1
 
+    // Collect cursors per highlight offset so overlapping cursors cycle colors
+    const cursorsByOffset = new Map<number, number[]>()
+    const colorCount = Math.max(this.remoteCursorStyleIds.length, 1)
+
     data.forEach((v, index) => {
       // Skip our own cursor
       if (index === selfSlotIndex) return
@@ -612,24 +633,44 @@ export class CollaborativeAdapter {
       const newlinesBefore = countNewlinesBefore(textContent, clampedPos)
       const hlOffset = displayOffset - newlinesBefore
 
-      // Render as a 1-char-wide highlight at the cursor position
+      // Color is tied to the user's slot index so it stays stable
+      const colorIdx = index % colorCount
+
+      if (!cursorsByOffset.has(hlOffset)) {
+        cursorsByOffset.set(hlOffset, [])
+      }
+      cursorsByOffset.get(hlOffset)!.push(colorIdx)
+    })
+
+    // Render highlights, cycling through colors at each position
+    for (const [hlOffset, colorIndices] of cursorsByOffset) {
+      // Use the last color in the list for overlapping cursors (most recently assigned)
+      // This creates a visual cycle as users join
+      const colorIdx = colorIndices[colorIndices.length - 1]
+      const styleId = this.remoteCursorStyleIds[colorIdx] ?? 0
       const highlightEnd = hlOffset + 1
       this.editBuffer.addHighlightByCharRange({
         start: hlOffset,
         end: highlightEnd,
-        styleId: this.remoteCursorStyleId ?? 0,
+        styleId,
         priority: 100,
         hlRef: CollaborativeAdapter.REMOTE_CURSOR_HLREF,
       })
-    })
+    }
   }
 
   /**
-   * Set the styleId to use for rendering remote cursors.
-   * This should be a style registered via SyntaxStyle.registerStyle().
+   * Register cursor styles for remote users on the given SyntaxStyle.
+   * Each color in the palette gets its own underline style.
+   * Must be called before remote cursors will render.
    */
-  public setRemoteCursorStyleId(styleId: number): void {
-    this.remoteCursorStyleId = styleId
+  public registerCursorStyles(syntaxStyle: SyntaxStyle): void {
+    this.remoteCursorStyleIds = CURSOR_COLORS.map(([r, g, b], i) =>
+      syntaxStyle.registerStyle(`remote-cursor-${i}`, {
+        fg: RGBA.fromValues(r, g, b, 1),
+        underline: true,
+      }),
+    )
   }
 
   /**
@@ -656,10 +697,11 @@ export class CollaborativeAdapter {
 
       let pos = slotRef ? t.resolveRef(slotRef) : 0
       if (pos === 0) {
-        // First time: insert a new slot at position 0, get ref inside transaction
-        cursors.dataUpdate(0, 0, null)
-        slotRef = cursors.refAt(1)
-        pos = 1
+        // First time: insert a new slot at the END so existing indices are stable
+        const len = cursors.length()
+        cursors.dataUpdate(len, 0, null)
+        slotRef = cursors.refAt(len + 1)
+        pos = len + 1
       }
 
       cursors.set(pos, text.refAt(clampedIndex))
@@ -675,6 +717,23 @@ export class CollaborativeAdapter {
   public destroy(): void {
     if (this.destroyed) return
     this.destroyed = true
+
+    // Remove our cursor slot from the cursors inode
+    if (this.cursorsInoName && this.localCursorSlotRef) {
+      const cursorsInoName = this.cursorsInoName
+      const slotRef = this.localCursorSlotRef
+      this.floor.perform(function* (t) {
+        const cursors = t.byIno(cursorsInoName)
+        const pos = t.resolveRef(slotRef)
+        if (pos > 0) {
+          // dataUpdate index is pos - 1 (pos is 1-indexed)
+          cursors.dataUpdate(pos - 1, 1)
+        }
+      })
+    }
+
+    // Clear remote cursor highlights
+    this.editBuffer.removeHighlightsByRef(CollaborativeAdapter.REMOTE_CURSOR_HLREF)
 
     this.editBuffer.insertText = this.originalInsertText
     this.editBuffer.insertChar = this.originalInsertChar
