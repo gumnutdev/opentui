@@ -147,6 +147,17 @@ function codepointDisplayWidth(cp: number): number {
   return 1
 }
 
+/**
+ * Count the number of newline characters before a given string index.
+ */
+function countNewlinesBefore(text: string, stringIndex: number): number {
+  let count = 0
+  for (let i = 0; i < stringIndex && i < text.length; i++) {
+    if (text[i] === "\n") count++
+  }
+  return count
+}
+
 export interface CollaborativeAdapterOptions {
   /** The inode name for the text content in the GumnutFloor */
   inoName: string
@@ -162,6 +173,9 @@ export interface CollaborativeAdapterOptions {
  *
  * It monkey-patches EditBuffer and EditorView mutation methods (same pattern as ExtmarksController)
  * to intercept local edits, send them to foiled, and apply remote changes back.
+ *
+ * IMPORTANT: Do NOT call floor.update() directly. Use adapter.applyServerUpdate() instead,
+ * which wraps floor.update() with InoPosRef-based cursor preservation.
  */
 export class CollaborativeAdapter {
   private editBuffer: EditBuffer
@@ -189,8 +203,13 @@ export class CollaborativeAdapter {
   private originalReplaceText: typeof EditBuffer.prototype.replaceText
   private originalClear: typeof EditBuffer.prototype.clear
 
-  // Cursor tracking
-  private cursorRef: InoPosRef | null = null
+  // Remote cursor rendering
+  private static readonly REMOTE_CURSOR_HLREF = 60000
+  private remoteCursorStyleId: number | null = null
+  // Our slot ref in the cursors inode (so we can filter self out)
+  private localCursorSlotRef: InoPosRef | null = null
+  // Last broadcast cursor offset to avoid redundant updates
+  private lastBroadcastOffset = -1
 
   constructor(
     editBuffer: EditBuffer,
@@ -228,15 +247,6 @@ export class CollaborativeAdapter {
     // Patch methods
     this.patchMutationMethods()
     this.patchUndoRedo()
-
-    // Listen for remote changes
-    floor.addListener(options.signal, (changes: InoChanges) => {
-      if (this.destroyed) return
-      const change = changes.get(this.inoName)
-      if (change) {
-        this.applyRemoteUpdate()
-      }
-    })
 
     options.signal.addEventListener("abort", () => {
       this.destroy()
@@ -293,6 +303,12 @@ export class CollaborativeAdapter {
     } finally {
       this._applyingRemote = false
     }
+
+    // Broadcast our cursor position to other users
+    this.broadcastLocalCursor()
+
+    // Re-render remote cursors (originalSetText clears all highlights)
+    this.renderRemoteCursors()
 
     this.requestRenderFn()
   }
@@ -491,37 +507,166 @@ export class CollaborativeAdapter {
   }
 
   /**
-   * Apply a remote update from foiled to the EditBuffer.
-   * Preserves cursor position using InoPosRef.
+   * Apply a server update packet to the floor and sync to EditBuffer.
+   * This MUST be used instead of calling floor.update() directly,
+   * because it saves cursor position as InoPosRef BEFORE the OT transform
+   * and resolves it AFTER, so the cursor stays relative to its surrounding text.
+   *
+   * Returns the InoChanges from floor.update().
    */
-  private applyRemoteUpdate(): void {
-    if (this.destroyed) return
+  public applyServerUpdate(packet: { p: Record<string, unknown> }): InoChanges {
+    if (this.destroyed) {
+      return this.floor.update(packet as any)
+    }
 
-    // Save cursor position as InoPosRef
+    // Save cursor and anchor as InoPosRef BEFORE the update
     const cursorOffset = this.editorView.getVisualCursor().offset
-    const currentText = this.getFloorText()
+    const oldText = this.editBuffer.getText()
+    const cursorStringIndex = displayWidthToStringIndex(oldText, cursorOffset)
+    const clampedCursorIndex = Math.min(cursorStringIndex, this.model.length())
+    const cursorRef = this.model.length() > 0 ? this.floor.byIno(this.inoName).refAt(clampedCursorIndex) : null
 
-    // We need the cursor position in string-index space for the ref
-    const cursorStringIndex = displayWidthToStringIndex(this.editBuffer.getText(), cursorOffset)
-    const clampedIndex = Math.min(cursorStringIndex, currentText.length)
+    // Apply the update to the floor
+    const changes = this.floor.update(packet as any)
 
-    // Read updated text from floor
-    const newText = currentText
+    // Check if our text inode changed
+    if (!changes.has(this.inoName) && !changes.has(this.cursorsInoName ?? "")) {
+      return changes
+    }
 
-    // Apply to EditBuffer
-    this._applyingRemote = true
-    try {
-      this.originalSetText(newText)
+    if (changes.has(this.inoName)) {
+      // Read updated text from floor
+      const newText = this.getFloorText()
 
-      // Restore cursor: convert string index back to display-width
-      const newCursorStringIndex = Math.min(clampedIndex, newText.length)
+      // Resolve cursor ref to get new position
+      let newCursorStringIndex = 0
+      if (cursorRef) {
+        newCursorStringIndex = Math.min(this.floor.resolveRef(cursorRef), newText.length)
+      }
       const newCursorDisplayOffset = stringIndexToDisplayWidth(newText, newCursorStringIndex)
-      this.editorView.setCursorByOffset(newCursorDisplayOffset)
-    } finally {
-      this._applyingRemote = false
+
+      // Apply to EditBuffer
+      this._applyingRemote = true
+      try {
+        this.originalSetText(newText)
+        this.editorView.setCursorByOffset(newCursorDisplayOffset)
+      } finally {
+        this._applyingRemote = false
+      }
+
+      // Reset dedup so cursor broadcast picks up the new text state
+      this.lastBroadcastOffset = -1
+    }
+
+    // Update remote cursor highlights when text or cursors change
+    if (this.cursorsInoName && (changes.has(this.cursorsInoName) || changes.has(this.inoName))) {
+      this.renderRemoteCursors()
     }
 
     this.requestRenderFn()
+    return changes
+  }
+
+  /**
+   * Acknowledge a server sequence number.
+   * Wraps floor.ackToSeq() for convenience.
+   */
+  public applyServerAck(seq: number): void {
+    this.floor.ackToSeq(seq)
+  }
+
+  /**
+   * Render remote cursor positions as highlights in the EditBuffer.
+   * Uses addHighlightByCharRange with a dedicated hlRef for easy removal/update.
+   * Filters out the local user's own cursor.
+   */
+  public renderRemoteCursors(): void {
+    if (!this.cursorsInoName) return
+
+    // Clear previous remote cursor highlights
+    this.editBuffer.removeHighlightsByRef(CollaborativeAdapter.REMOTE_CURSOR_HLREF)
+
+    const cursorsIno = this.floor.byIno(this.cursorsInoName)
+    const data = cursorsIno.data()
+    const textContent = this.getFloorText()
+
+    // Determine our own slot index so we can skip it
+    const selfSlotIndex = this.localCursorSlotRef
+      ? this.floor.resolveRef(this.localCursorSlotRef) - 1
+      : -1
+
+    data.forEach((v, index) => {
+      // Skip our own cursor
+      if (index === selfSlotIndex) return
+      if (!(v instanceof InoPosRef)) return
+      // Only render refs that point to our text inode
+      if (v.target !== this.inoName) return
+
+      const stringPos = this.floor.resolveRef(v)
+      const clampedPos = Math.min(stringPos, textContent.length)
+      const displayOffset = stringIndexToDisplayWidth(textContent, clampedPos)
+
+      // addHighlightByCharRange uses offsets that EXCLUDE newlines
+      // (walkLines with include_newlines_in_offset=false), but our
+      // displayOffset INCLUDES newlines. Subtract the newline count.
+      const newlinesBefore = countNewlinesBefore(textContent, clampedPos)
+      const hlOffset = displayOffset - newlinesBefore
+
+      // Render as a 1-char-wide highlight at the cursor position
+      const highlightEnd = hlOffset + 1
+      this.editBuffer.addHighlightByCharRange({
+        start: hlOffset,
+        end: highlightEnd,
+        styleId: this.remoteCursorStyleId ?? 0,
+        priority: 100,
+        hlRef: CollaborativeAdapter.REMOTE_CURSOR_HLREF,
+      })
+    })
+  }
+
+  /**
+   * Set the styleId to use for rendering remote cursors.
+   * This should be a style registered via SyntaxStyle.registerStyle().
+   */
+  public setRemoteCursorStyleId(styleId: number): void {
+    this.remoteCursorStyleId = styleId
+  }
+
+  /**
+   * Broadcast the local cursor position to the cursors inode.
+   * Should be called after local edits and on cursor movement.
+   */
+  public broadcastLocalCursor(): void {
+    if (this.destroyed || !this.cursorsInoName) return
+
+    const cursorOffset = this.editorView.getVisualCursor().offset
+    if (cursorOffset === this.lastBroadcastOffset) return
+    this.lastBroadcastOffset = cursorOffset
+    const currentText = this.getFloorText()
+    const cursorStringIndex = displayWidthToStringIndex(currentText, cursorOffset)
+    const clampedIndex = Math.min(cursorStringIndex, this.model.length())
+
+    const inoName = this.inoName
+    const cursorsInoName = this.cursorsInoName
+    let slotRef = this.localCursorSlotRef
+
+    this.floor.perform(function* (t) {
+      const cursors = t.byIno(cursorsInoName)
+      const text = t.byIno(inoName)
+
+      let pos = slotRef ? t.resolveRef(slotRef) : 0
+      if (pos === 0) {
+        // First time: insert a new slot at position 0, get ref inside transaction
+        cursors.dataUpdate(0, 0, null)
+        slotRef = cursors.refAt(1)
+        pos = 1
+      }
+
+      cursors.set(pos, text.refAt(clampedIndex))
+    })
+
+    // Store the ref back (set on first insert, unchanged on subsequent calls)
+    this.localCursorSlotRef = slotRef
   }
 
   /**

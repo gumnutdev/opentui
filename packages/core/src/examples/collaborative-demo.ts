@@ -4,9 +4,10 @@ import {
   BoxRenderable,
   TextRenderable,
   KeyEvent,
+  SyntaxStyle,
+  RGBA,
 } from "../index.js"
 import { CollaborativeAdapter } from "../lib/collaborative-adapter.js"
-import { CursorSync } from "../lib/cursor-sync.js"
 import { GumnutFloor } from "foiled/client/lib/gumnut/floor.ts"
 import { connectToPulse } from "foiled/client/lib/pulse/conn.ts"
 import type { InPacket, OutPacket } from "foiled/client/lib/ymodel/types.ts"
@@ -43,6 +44,13 @@ export async function run(rendererInstance: CliRenderer): Promise<void> {
   })
   parentContainer.add(editorBox)
 
+  // Set up syntax style for remote cursor highlighting
+  const syntaxStyle = SyntaxStyle.create()
+  const remoteCursorStyleId = syntaxStyle.registerStyle("remote-cursor", {
+    bg: RGBA.fromValues(1, 0.6, 0, 0.8),
+    fg: RGBA.fromValues(0, 0, 0, 1),
+  })
+
   editor = new TextareaRenderable(renderer, {
     id: "editor",
     textColor: "#F0F6FC",
@@ -52,6 +60,7 @@ export async function run(rendererInstance: CliRenderer): Promise<void> {
     showCursor: true,
     cursorColor: "#4ECDC4",
     placeholder: "Connecting to collaboration server...",
+    syntaxStyle,
   })
   editorBox.add(editor)
 
@@ -76,26 +85,7 @@ export async function run(rendererInstance: CliRenderer): Promise<void> {
     renderer?.requestRender()
   })
 
-  const cursorSync = new CursorSync(floor, editor.editBuffer, editor.editorView, {
-    cursorsInoName: FIXED_CURSORS,
-    textInoName: FIXED_STRING,
-    signal: ac.signal,
-    onCursorsChanged: (cursors) => {
-      if (statusText) {
-        const cursorInfo = cursors.map((c) => `User ${c.userId}@${c.displayOffset}`).join(", ")
-        const localCursor = editor?.logicalCursor
-        statusText.content = `Line ${(localCursor?.row ?? 0) + 1}, Col ${(localCursor?.col ?? 0) + 1} | Remote cursors: ${cursorInfo || "none"}`
-      }
-    },
-  })
-
-  // Update cursor on change
-  editor.onCursorChange = () => {
-    const cursor = editor?.editorView.getVisualCursor()
-    if (cursor) {
-      cursorSync.updateLocalCursor(cursor.offset)
-    }
-  }
+  adapter.setRemoteCursorStyleId(remoteCursorStyleId)
 
   // Handle ESC to quit
   rendererInstance.keyInput.on("keypress", (key: KeyEvent) => {
@@ -107,12 +97,14 @@ export async function run(rendererInstance: CliRenderer): Promise<void> {
 
   setupCommonDemoKeys(rendererInstance)
 
-  // Update status display
+  // Update status display and broadcast cursor position each frame
   rendererInstance.setFrameCallback(async () => {
     if (statusText && editor && !editor.isDestroyed) {
       try {
         const cursor = editor.logicalCursor
         statusText.content = `Line ${cursor.row + 1}, Col ${cursor.col + 1} | Collaborative mode`
+        adapter.broadcastLocalCursor()
+        adapter.renderRemoteCursors()
       } catch {
         // Ignore errors during shutdown
       }
@@ -155,11 +147,13 @@ export async function run(rendererInstance: CliRenderer): Promise<void> {
         version = pack.v
 
         if ("seq" in pack) {
-          floor.ackToSeq(pack.seq)
+          adapter.applyServerAck(pack.seq)
           continue
         }
 
-        floor.update(pack)
+        // Use adapter.applyServerUpdate() instead of floor.update()
+        // This preserves cursor position through OT transforms
+        adapter.applyServerUpdate(pack)
       }
 
       // Outbound events to server
